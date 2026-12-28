@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CS2 Highlight Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <span>CS2 Highlight Studio</span>
+      <span class="badge-muted">9:16 • Local • Free</span>
+    </div>
+    <nav class="steps" aria-label="Шаги">
+      <button class="step active" data-step="1">1. Демка</button>
+      <button class="step" data-step="2" id="nav-step-2" disabled>2. Моменты</button>
+      <button class="step" data-step="3" id="nav-step-3" disabled>3. Экспорт</button>
+    </nav>
+    <div id="ffmpeg-pill" class="pill">ffmpeg: проверка…</div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <!-- ЭКРАН 1: ВЫБОР ДЕМКИ -->
+    <section id="screen-1" class="screen active">
+      <h1>Выбор демки CS2</h1>
+      <p class="subtitle">Перетащите <code>.dem</code> или архив (<code>.gz</code>, <code>.bz2</code>, <code>.zst</code>), либо укажите папку с демками. Всё обрабатывается локально.</p>
+
+      <div id="dropzone" class="dropzone" tabindex="0">
+        <div class="dz-icon">⬇</div>
+        <div class="dz-title">Перетащите файл демки сюда</div>
+        <div class="dz-sub">или нажмите, чтобы выбрать на компьютере</div>
+        <input type="file" id="file-input" accept=".dem,.gz,.bz2,.zst" hidden />
+      </div>
+
+      <div class="card row-card">
+        <input type="text" id="folder-input" placeholder="Путь к папке с демками, например D:\CS2\demos" />
+        <select id="batch-threshold" title="Минимальный порог для пакетной очереди">
+          <option value="2K+">2K+</option>
+          <option value="3K+">3K+</option>
+          <option value="4K+">4K+</option>
+          <option value="ACE">ACE</option>
+          <option value="Клатчи">Клатчи</option>
+        </select>
+        <button id="scan-folder-btn" class="btn secondary">Сканировать папку</button>
+      </div>
+
+      <div id="folder-results" class="hidden card">
+        <h3>Найденные демки в папке</h3>
+        <div id="folder-list" class="list"></div>
+        <div id="folder-errors" class="error-box hidden"></div>
+      </div>
+
+      <div id="players-panel" class="hidden card">
+        <div class="panel-header">
+          <div>
+            <h2 id="demo-title">—</h2>
+            <p class="meta" id="demo-meta">—</p>
+          </div>
+          <button id="goto-highlights-btn" class="btn primary" disabled>Найти моменты →</button>
+        </div>
+        <p class="meta">Выберите свой ник (последний SteamID64 запоминается автоматически):</p>
+        <div id="players-grid" class="players-grid"></div>
+      </div>
+    </section>
+
+    <!-- ЭКРАН 2: ОЧЕРЕДЬ МОМЕНТОВ -->
+    <section id="screen-2" class="screen">
+      <div class="panel-header">
+        <div>
+          <h1>Найденные моменты</h1>
+          <p class="meta" id="highlights-summary">—</p>
+        </div>
+        <div class="actions">
+          <button class="btn secondary" data-go-step="1">← Назад</button>
+          <button class="btn primary" data-go-step="3">Экспорт →</button>
+        </div>
+      </div>
+
+      <div class="card controls-bar">
+        <div class="control-group">
+          <label for="weapon-filter">Оружие</label>
+          <select id="weapon-filter">
+            <option value="all">Все</option>
+            <option value="rifles">Винтовки</option>
+            <option value="awp">AWP</option>
+            <option value="pistols">Пистолеты / Deagle</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label for="kill-window">Окно между фрагами (сек)</label>
+          <input type="number" id="kill-window" min="2" max="45" step="1" value="12" />
+        </div>
+        <button id="refresh-highlights-btn" class="btn secondary">Обновить</button>
+        <button id="select-all-btn" class="btn ghost">Выбрать все</button>
+      </div>
+
+      <div id="highlights-list" class="highlights-list"></div>
+    </section>
+
+    <!-- ЭКРАН 3: ЭКСПОРТ -->
+    <section id="screen-3" class="screen">
+      <div class="panel-header">
+        <div>
+          <h1>Экспорт готовых роликов</h1>
+          <p class="meta" id="export-summary">—</p>
+        </div>
+        <button class="btn secondary" data-go-step="2">← К списку моментов</button>
+      </div>
+
+      <!-- Быстрые пресеты -->
+      <div class="card">
+        <div class="panel-header" style="margin-bottom:6px;">
+          <h3 style="margin:0;">Быстрые пресеты</h3>
+          <span class="meta" style="margin:0;">Просто выставляют галочки ниже — любую можно изменить вручную</span>
+        </div>
+        <div class="actions">
+          <button id="preset-clean" class="btn secondary">Чистый fragmovie</button>
+          <button id="preset-tiktok" class="btn secondary">TikTok / Shorts</button>
+          <button id="preset-cinema" class="btn secondary">Кино 16:9</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Настройки монтажа (независимые переключатели) -->
+        <div class="card">
+          <h3>Настройки монтажа (всё по выбору)</h3>
+          <div class="form-grid">
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-hide-hud" />
+              <span>Скрывать лишний HUD в CS2 (<code>cl_draw_only_deathnotices 1</code>)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-speedramp" />
+              <span>Спидрамп между фрагами (возврат 1.0x за 0.7 с до фрага)</span>
+            </label>
+            <div class="row-card" style="gap:8px; padding:4px 0;">
+              <label style="flex:1; font-size:12px;">
+                Порог паузы: <span id="sr-thresh-val">2.2</span> с
+                <input type="range" id="sr-thresh" min="1.2" max="6.0" step="0.2" value="2.2" />
+              </label>
+              <label style="flex:1; font-size:12px;">
+                Скорость: <span id="sr-factor-val">3.0</span>x
+                <input type="range" id="sr-factor" min="2.5" max="4.0" step="0.1" value="3.0" />
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-micro-zoom" />
+              <span>Микро-зум и всплеск контраста на фрагах (1.00 → 1.06 → 1.00)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-music" />
+              <span>Фоновая музыка (локальный .mp3 / .wav)</span>
+            </label>
+            <input type="text" id="music-path" placeholder="Путь к .mp3/.wav, например D:\Music\track.mp3" />
+            <div class="row-card" style="gap:8px; padding:2px 0;">
+              <label style="flex:1; font-size:12px;">
+                Громкость: <span id="music-vol-val">0.25</span>
+                <input type="range" id="music-vol" min="0.05" max="1.0" step="0.05" value="0.25" />
+              </label>
+              <label class="checkbox-row" style="font-size:12px;">
+                <input type="checkbox" id="music-ducking" checked />
+                <span>Приглушать под выстрелы</span>
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-killfeed-crop" />
+              <span>Вырезка киллфида сверху в 9:16</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="show-badge" />
+              <span>Текстовая плашка сверху (ACE / 4K / 3K + карта)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-color-grade" />
+              <span>Лёгкая цветокоррекция</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-fade" />
+              <span>Плавный fade (0.25 с в начале и конце)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-concat-montage" />
+              <span>Склеить все выбранные клипы в общий <code>montage.mp4</code></span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="keep-raw-mkv" />
+              <span>Оставлять исходные <code>raw_capture_XX.mkv</code></span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-generate-cover" />
+              <span>Генерировать обложку <code>cover_XX.jpg</code></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Пути CS2 и запись MP4 -->
+        <div class="card">
+          <h3>Пути CS2 и автозапись MP4</h3>
+          <div class="form-grid">
+            <label>
+              Формат
+              <select id="aspect-mode">
+                <option value="9:16">9:16 Вертикальный (1080×1920, 60 FPS)</option>
+                <option value="16:9">16:9 Горизонтальный (1920×1080, 60 FPS)</option>
+              </select>
+            </label>
+            <label>
+              Разрешение игры
+              <select id="input-res">
+                <option value="1920x1080">1920×1080 (16:9)</option>
+                <option value="1280x960">1280×960 (4:3 stretched)</option>
+                <option value="1440x1080">1440×1080 (4:3 stretched)</option>
+                <option value="2560x1440">2560×1440 (16:9)</option>
+              </select>
+            </label>
+            <label>
+              Путь к cs2.exe
+              <input type="text" id="cs2-path" />
+            </label>
+            <label>
+              Папка csgo (для временной копии .dem)
+              <input type="text" id="cs2-csgo-dir" />
+            </label>
+            <label>
+              Папка cfg (для clipper_auto.cfg)
+              <input type="text" id="cs2-cfg-dir" />
+            </label>
+            <button id="detect-cs2-btn" class="btn ghost" type="button">Автопоиск через Steam</button>
+            <label class="checkbox-row">
+              <input type="checkbox" id="use-nvenc" checked />
+              <span>Использовать NVENC (автооткат на libx264)</span>
+            </label>
+          </div>
+
+          <div class="actions stack" style="margin-top:14px;">
+            <div class="actions">
+              <button id="start-rec-btn" class="btn primary">Записать и собрать MP4</button>
+              <button id="stop-rec-btn" class="btn danger">Стоп</button>
+              <button id="open-output-btn" class="btn secondary">Открыть папку output</button>
+            </div>
+            <div class="actions">
+              <button id="export-cfg-btn" class="btn secondary">Сохранить highlights.cfg</button>
+              <button id="export-vdm-btn" class="btn secondary">Сохранить .vdm</button>
+              <button id="gen-ffmpeg-btn" class="btn ghost">Команды ffmpeg</button>
+            </div>
+          </div>
+
+          <div id="rec-status" class="meta" style="margin-top:10px;">Статус: ожидание.</div>
+          <pre id="export-preview" class="code-box hidden"></pre>
+          <pre id="ffmpeg-preview" class="code-box hidden"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
