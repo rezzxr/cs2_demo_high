@@ -1,6 +1,6 @@
 """Tests for CS2 .cfg and .vdm generation."""
 
-from app.cs2_recorder import generate_cs2_cfg, generate_vdm
+from app.cs2_recorder import build_steam_launch_uri, generate_cs2_cfg, generate_vdm
 
 
 SAMPLE_CLIPS = [
@@ -25,3 +25,11 @@ def test_generate_vdm_contains_demoactions():
     assert 'starttick "12800"' in vdm
     assert "demo_gototick 32000" in vdm
     assert "demo_pause 1" in vdm
+
+
+def test_build_steam_launch_uri_encodes_spaces():
+    uri = build_steam_launch_uri(width=1280, height=960, cfg_name="clipper_auto.cfg")
+    assert uri == (
+        "steam://rungameid/730//"
+        "-windowed%20-noborder%20-w%201280%20-h%20960%20+exec%20clipper_auto.cfg"
+    )
