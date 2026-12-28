@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CS2 Vertical Highlight Maker</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <span>CS2 Highlight Maker</span>
+      <span class="badge-muted">9:16 • Local • Free</span>
+    </div>
+    <nav class="steps" aria-label="Шаги">
+      <button class="step active" data-step="1">1. Демка</button>
+      <button class="step" data-step="2" id="nav-step-2" disabled>2. Моменты</button>
+      <button class="step" data-step="3" id="nav-step-3" disabled>3. Экспорт</button>
+    </nav>
+    <div id="ffmpeg-pill" class="pill">ffmpeg: проверка…</div>
+  </header>
+
+  <main class="container">
+    <div id="toast" class="toast hidden" role="status"></div>
+
+    <!-- ЭКРАН 1: ВЫБОР ДЕМКИ -->
+    <section id="screen-1" class="screen active">
+      <h1>Выбор демки CS2</h1>
+      <p class="subtitle">Перетащите <code>.dem</code> или архив (<code>.gz</code>, <code>.bz2</code>, <code>.zst</code>), либо укажите папку с демками. Всё обрабатывается локально.</p>
+
+      <div id="dropzone" class="dropzone" tabindex="0">
+        <div class="dz-icon">⬇</div>
+        <div class="dz-title">Перетащите файл демки сюда</div>
+        <div class="dz-sub">или нажмите, чтобы выбрать на компьютере</div>
+        <input type="file" id="file-input" accept=".dem,.gz,.bz2,.zst" hidden />
+      </div>
+
+      <div class="card row-card">
+        <input type="text" id="folder-input" placeholder="Путь к папке с демками, например D:\CS2\demos" />
+        <button id="scan-folder-btn" class="btn secondary">Сканировать папку</button>
+      </div>
+
+      <div id="folder-results" class="hidden card">
+        <h3>Найденные демки в папке</h3>
+        <div id="folder-list" class="list"></div>
+        <div id="folder-errors" class="error-box hidden"></div>
+      </div>
+
+      <div id="players-panel" class="hidden card">
+        <div class="panel-header">
+          <div>
+            <h2 id="demo-title">—</h2>
+            <p class="meta" id="demo-meta">—</p>
+          </div>
+          <button id="goto-highlights-btn" class="btn primary" disabled>Найти моменты →</button>
+        </div>
+        <p class="meta">Выберите свой ник (последний SteamID64 запоминается автоматически):</p>
+        <div id="players-grid" class="players-grid"></div>
+      </div>
+    </section>
+
+    <!-- ЭКРАН 2: ОЧЕРЕДЬ МОМЕНТОВ -->
+    <section id="screen-2" class="screen">
+      <div class="panel-header">
+        <div>
+          <h1>Найденные моменты</h1>
+          <p class="meta" id="highlights-summary">—</p>
+        </div>
+        <div class="actions">
+          <button class="btn secondary" data-go-step="1">← Назад</button>
+          <button class="btn primary" data-go-step="3">Экспорт →</button>
+        </div>
+      </div>
+
+      <div class="card controls-bar">
+        <div class="control-group">
+          <label for="weapon-filter">Оружие</label>
+          <select id="weapon-filter">
+            <option value="all">Все</option>
+            <option value="rifles">Винтовки</option>
+            <option value="awp">AWP</option>
+            <option value="pistols">Пистолеты / Deagle</option>
+          </select>
+        </div>
+        <div class="control-group">
+          <label for="kill-window">Окно между фрагами (сек)</label>
+          <input type="number" id="kill-window" min="2" max="45" step="1" value="12" />
+        </div>
+        <button id="refresh-highlights-btn" class="btn secondary">Обновить</button>
+        <button id="select-all-btn" class="btn ghost">Выбрать все</button>
+      </div>
+
+      <div id="highlights-list" class="highlights-list"></div>
+    </section>
+
+    <!-- ЭКРАН 3: ЭКСПОРТ -->
+    <section id="screen-3" class="screen">
+      <div class="panel-header">
+        <div>
+          <h1>Экспорт готовых роликов</h1>
+          <p class="meta" id="export-summary">—</p>
+        </div>
+        <button class="btn secondary" data-go-step="2">← К списку моментов</button>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Быстрый экспорт (без запуска CS2)</h3>
+          <p class="meta">Мгновенно создаёт готовый файл переходов и таймкоды для выбранных клипов.</p>
+          <div class="actions stack">
+            <button id="export-cfg-btn" class="btn primary">Сохранить highlights.cfg</button>
+            <button id="export-vdm-btn" class="btn secondary">Сохранить .vdm таймлайн</button>
+          </div>
+          <pre id="export-preview" class="code-box hidden"></pre>
+        </div>
+
+        <div class="card">
+          <h3>Автозапись и сборка MP4</h3>
+          <div class="form-grid">
+            <label>
+              Формат
+              <select id="aspect-mode">
+                <option value="9:16">9:16 Вертикальный (1080×1920, 60 FPS)</option>
+                <option value="16:9">16:9 Горизонтальный (1920×1080, 60 FPS)</option>
+              </select>
+            </label>
+            <label>
+              Разрешение игры
+              <select id="input-res">
+                <option value="1920x1080">1920×1080 (16:9)</option>
+                <option value="1280x960">1280×960 (4:3 stretched)</option>
+                <option value="1440x1080">1440×1080 (4:3 stretched)</option>
+                <option value="2560x1440">2560×1440 (16:9)</option>
+              </select>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="use-nvenc" checked />
+              <span>Использовать NVENC (автооткат на libx264)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="show-badge" />
+              <span>Плашка сверху (ACE / 4K / 3K + карта)</span>
+            </label>
+          </div>
+          <div class="actions stack" style="margin-top:14px;">
+            <button id="gen-ffmpeg-btn" class="btn secondary">Показать команды ffmpeg</button>
+            <div class="actions">
+              <button id="start-rec-btn" class="btn primary">Подготовить автозапись</button>
+              <button id="stop-rec-btn" class="btn danger">Стоп</button>
+            </div>
+          </div>
+          <div id="rec-status" class="meta" style="margin-top:10px;">Статус: ожидание.</div>
+          <pre id="ffmpeg-preview" class="code-box hidden"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
