@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,117 @@ from app.ffmpeg_builder import (
     detect_dshow_audio_device,
     find_ffmpeg,
 )
+
+
+def build_steam_launch_uri(
+    width: int = 1920,
+    height: int = 1080,
+    cfg_name: str = "clipper_auto.cfg",
+) -> str:
+    """Build a steam://rungameid/730//... URI with URL-encoded launch arguments."""
+    args = f"-windowed -noborder -w {int(width)} -h {int(height)} +exec {cfg_name}"
+    encoded = urllib.parse.quote(args, safe="-+")
+    return f"steam://rungameid/730//{encoded}"
+
+
+def find_steam_exe() -> str | None:
+    """Locate steam.exe via Windows registry (SteamExe or SteamPath)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg  # type: ignore[import-not-found]
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+            for value_name, suffix in (("SteamExe", ""), ("SteamPath", "steam.exe")):
+                try:
+                    raw, _ = winreg.QueryValueEx(key, value_name)
+                    candidate = Path(raw) / suffix if suffix else Path(raw)
+                    if candidate.exists():
+                        return str(candidate)
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return None
+
+
+def launch_cs2_via_steam(
+    width: int = 1920,
+    height: int = 1080,
+    cfg_name: str = "clipper_auto.cfg",
+) -> tuple[bool, str]:
+    """Launch CS2 through Steam protocol URI (or steam.exe -applaunch 730 fallback)."""
+    uri = build_steam_launch_uri(width=width, height=height, cfg_name=cfg_name)
+    if hasattr(os, "startfile"):
+        try:
+            os.startfile(uri)  # type: ignore[attr-defined]
+            return True, uri
+        except OSError:
+            pass
+
+    steam_exe = find_steam_exe()
+    if steam_exe:
+        try:
+            subprocess.Popen([
+                steam_exe,
+                "-applaunch", "730",
+                "-windowed",
+                "-noborder",
+                "-w", str(int(width)),
+                "-h", str(int(height)),
+                "+exec", cfg_name,
+            ])
+            return True, f"{steam_exe} -applaunch 730"
+        except OSError as exc:
+            return False, str(exc)
+    return False, f"Не удалось открыть {uri} и не найден steam.exe"
+
+
+def is_cs2_running() -> bool:
+    """Check if cs2.exe is currently present in the Windows process list."""
+    if sys.platform != "win32":
+        return False
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq cs2.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return "cs2.exe" in (proc.stdout or "").lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def wait_for_cs2_process(
+    stop_event: threading.Event,
+    timeout_sec: float = 60.0,
+    poll_interval: float = 1.5,
+) -> bool:
+    """Poll until cs2.exe appears in tasklist or timeout/stop_event occurs."""
+    deadline = time.monotonic() + max(1.0, float(timeout_sec))
+    while time.monotonic() < deadline and not stop_event.is_set():
+        if is_cs2_running():
+            return True
+        time.sleep(poll_interval)
+    return False
+
+
+def kill_cs2_process() -> None:
+    """Force-terminate cs2.exe on Windows via taskkill."""
+    if sys.platform != "win32":
+        return
+    try:
+        subprocess.run(
+            ["taskkill", "/IM", "cs2.exe", "/F"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _parse_libraryfolders_vdf(vdf_path: Path) -> list[Path]:
@@ -314,24 +427,18 @@ class RecordingController:
         input_h = int(options.get("input_height", 1080))
         fps = int(options.get("fps", 60))
 
-        # Launch cs2.exe if present
-        cs2_exe = Path(cs2_path) if cs2_path else Path(DEFAULT_CS2_EXE)
-        if cs2_exe.exists():
-            self._update(stage="launch_cs2", message="Запуск CS2 с clipper_auto.cfg…")
-            try:
-                cs2_proc = subprocess.Popen([
-                    str(cs2_exe),
-                    "-windowed",
-                    "-noborder",
-                    "-w", str(input_w),
-                    "-h", str(input_h),
-                    "+exec", "clipper_auto.cfg",
-                ])
-                with self._lock:
-                    self._processes.append(cs2_proc)
-                time.sleep(2.0)
-            except OSError as exc:
-                self._update(message=f"Не удалось запустить cs2.exe: {exc}")
+        # Launch CS2 via Steam protocol (avoids Windows permission error on direct cs2.exe Popen)
+        self._update(stage="launch_cs2", message="Ожидание запуска CS2 через Steam…")
+        launched, launch_info = launch_cs2_via_steam(
+            width=input_w, height=input_h, cfg_name="clipper_auto.cfg"
+        )
+        if launched:
+            if not wait_for_cs2_process(self._stop_event, timeout_sec=60.0):
+                self._update(
+                    message="CS2 не появилась за 60 с — продолжаю ожидание/проверку…"
+                )
+        else:
+            self._update(message=f"Запуск через Steam не удался: {launch_info}")
 
         prefer_nvenc = bool(options.get("use_nvenc", True))
         encoder = choose_video_encoder(prefer_nvenc=prefer_nvenc, ffmpeg_path=ffmpeg_exe)
@@ -481,6 +588,7 @@ class RecordingController:
             )
             list_file.unlink(missing_ok=True)
 
+        kill_cs2_process()
         self._cleanup_temp_files()
         if self._stop_event.is_set():
             self._update(status="stopped", stage="stopped", message="Запись остановлена пользователем.")
@@ -572,6 +680,7 @@ class RecordingController:
                     stopped += 1
             self._processes = []
 
+        kill_cs2_process()
         self._cleanup_temp_files()
         self._update(
             status="stopped",
