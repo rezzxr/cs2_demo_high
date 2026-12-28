@@ -1,51 +1,59 @@
 @echo off
-chcp 65001 >nul
 setlocal EnableDelayedExpansion
-title CS2 Vertical Highlight Maker
+title CS2 Highlight Studio
 
 cd /d "%~dp0"
 
-echo [1/4] Проверка Python...
+echo [1/4] Checking Python...
 where python >nul 2>&1
 if errorlevel 1 (
-    echo [ОШИБКА] Python не найден в PATH. Установите Python 3.11+ с python.org и отметьте "Add Python to PATH".
+    echo [ERROR] Python not found in PATH. Install Python 3.11+ from python.org and enable "Add Python to PATH".
     pause
     exit /b 1
 )
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [2/4] Создание виртуального окружения .venv...
+    echo [2/4] Creating virtual environment .venv...
     python -m venv .venv
     if errorlevel 1 (
-        echo [ОШИБКА] Не удалось создать виртуальное окружение.
+        echo [ERROR] Failed to create virtual environment.
+        pause
+        exit /b 1
+    )
+    echo [3/4] Installing dependencies from requirements.txt...
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
+    if errorlevel 1 (
+        echo [ERROR] Failed to install dependencies.
         pause
         exit /b 1
     )
 ) else (
-    echo [2/4] Виртуальное окружение .venv найдено.
-)
-
-echo [3/4] Проверка и установка зависимостей...
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -q -r requirements.txt
-if errorlevel 1 (
-    echo [ОШИБКА] Не удалось установить зависимости из requirements.txt.
-    pause
-    exit /b 1
+    echo [2/4] Virtual environment .venv found.
+    echo [3/4] Checking core dependencies...
+    ".venv\Scripts\python.exe" -c "import fastapi, uvicorn, demoparser2" >nul 2>&1
+    if errorlevel 1 (
+        ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
+        if errorlevel 1 (
+            echo [ERROR] Failed to install dependencies.
+            pause
+            exit /b 1
+        )
+    )
 )
 
 where ffmpeg >nul 2>&1
 if errorlevel 1 (
     if exist "bin\ffmpeg.exe" (
-        echo [OK] Найден локальный bin\ffmpeg.exe
+        echo [OK] Found local bin\ffmpeg.exe
     ) else (
-        echo [ПРЕДУПРЕЖДЕНИЕ] ffmpeg не найден в PATH и в bin\ffmpeg.exe.
-        echo   Быстрый экспорт .cfg/.vdm будет работать, а для сборки MP4 положите ffmpeg.exe в папку bin\.
+        echo [WARN] ffmpeg not found in PATH or bin\ffmpeg.exe.
+        echo        CFG/VDM export works; place ffmpeg.exe in bin\ for MP4 capture/encode.
     )
 ) else (
-    echo [OK] ffmpeg найден в PATH.
+    echo [OK] ffmpeg found in PATH.
 )
 
-echo [4/4] Запуск локального интерфейса http://127.0.0.1:8765 ...
-start "" "http://127.0.0.1:8765"
+echo [4/4] Starting local server at http://127.0.0.1:8765 ...
+start "" cmd /c "timeout /t 2 /nobreak >nul && start http://127.0.0.1:8765"
 ".venv\Scripts\python.exe" -m uvicorn app.server:app --host 127.0.0.1 --port 8765
 pause

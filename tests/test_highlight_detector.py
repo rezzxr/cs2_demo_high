@@ -3,6 +3,7 @@
 from app.highlight_detector import (
     classify_weapon,
     detect_highlights,
+    merge_round_highlights,
     merge_tick_segments,
 )
 
@@ -107,3 +108,36 @@ def test_merge_tick_segments_splits_long_pauses():
     assert len(segs) == 2
     assert segs[0]["start_tick"] < 1000
     assert segs[1]["start_tick"] > 4000
+
+
+def test_merge_round_highlights_combines_duplicate_clutches():
+    clips = [
+        {
+            "round": 5,
+            "label": "1v2",
+            "start_tick": 10000,
+            "end_tick": 10500,
+            "kills": 1,
+            "kill_ticks": [10200],
+            "tags": ["1v2"],
+            "weapons": ["ak47"],
+            "spectacle_score": 50,
+        },
+        {
+            "round": 5,
+            "label": "1v3",
+            "start_tick": 10400,
+            "end_tick": 11000,
+            "kills": 2,
+            "kill_ticks": [10700],
+            "tags": ["1v3"],
+            "weapons": ["deagle"],
+            "spectacle_score": 70,
+        },
+    ]
+    merged = merge_round_highlights(clips, tick_rate=64.0, max_gap_sec=12.0)
+    assert len(merged) == 1
+    assert merged[0]["label"] == "1v3"
+    assert merged[0]["start_tick"] == 10000
+    assert merged[0]["end_tick"] == 11000
+    assert merged[0]["kill_ticks"] == [10200, 10700]

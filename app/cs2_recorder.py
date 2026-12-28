@@ -30,10 +30,114 @@ def build_steam_launch_uri(
     height: int = 1080,
     cfg_name: str = "clipper_auto.cfg",
 ) -> str:
-    """Build a steam://rungameid/730//... URI with URL-encoded launch arguments."""
-    args = f"-windowed -noborder -w {int(width)} -h {int(height)} +exec {cfg_name}"
+    """Build a steam://rungameid/730//... URI with -condebug and URL-encoded args."""
+    args = f"-windowed -noborder -condebug -w {int(width)} -h {int(height)} +exec {cfg_name}"
     encoded = urllib.parse.quote(args, safe="-+")
     return f"steam://rungameid/730//{encoded}"
+
+
+def make_run_output_dir(base_dir: str | Path, demo_name: str) -> Path:
+    """Create a timestamped output subfolder: <base_dir>/<demo_stem>_<YYYYMMDD_HHMMSS>."""
+    stem = Path(demo_name or "demo").stem
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", stem).strip("_") or "demo"
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    run_dir = Path(base_dir) / f"{safe_stem}_{stamp}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def parse_console_markers(text: str) -> list[str]:
+    """Extract all [CLIPPER_*] markers present in a CS2 console.log chunk."""
+    return re.findall(r"\[CLIPPER_[A-Z0-9_]+\]", text or "")
+
+
+def wait_for_console_marker(
+    log_path: str | Path,
+    marker: str,
+    start_offset: int = 0,
+    stop_event: threading.Event | None = None,
+    timeout_sec: float = 90.0,
+    poll_interval: float = 0.25,
+) -> tuple[bool, int]:
+    """Tail console.log from start_offset until marker is seen or timeout/stop_event."""
+    path = Path(log_path)
+    offset = max(0, int(start_offset))
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return False, offset
+        if path.exists():
+            try:
+                size = path.stat().st_size
+                if size < offset:
+                    offset = 0
+                if size > offset:
+                    with path.open("r", encoding="utf-8", errors="ignore") as fh:
+                        fh.seek(offset)
+                        chunk = fh.read()
+                        offset = fh.tell()
+                    if marker in parse_console_markers(chunk):
+                        return True, offset
+            except OSError:
+                pass
+        time.sleep(poll_interval)
+    return False, offset
+
+
+def find_cs2_hwnd() -> int | None:
+    """Find the main visible window HWND of cs2.exe via Win32 ctypes API.
+
+    Never minimizes CS2 or sets TOPMOST so the engine continues rendering behind other windows.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        # Look up cs2.exe PID via tasklist
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq cs2.exe", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        pids: set[int] = set()
+        for line in (proc.stdout or "").splitlines():
+            parts = [p.strip().strip('"') for p in line.split(",")]
+            if len(parts) >= 2 and parts[0].lower() == "cs2.exe":
+                try:
+                    pids.add(int(parts[1]))
+                except ValueError:
+                    continue
+        if not pids:
+            return None
+
+        user32 = ctypes.windll.user32
+        found_hwnds: list[int] = []
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value not in pids:
+                return True
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                w = rect.right - rect.left
+                h = rect.bottom - rect.top
+                if w > 100 and h > 100:
+                    found_hwnds.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        return found_hwnds[0] if found_hwnds else None
+    except Exception:
+        return None
 
 
 def find_steam_exe() -> str | None:
@@ -218,6 +322,7 @@ def generate_cs2_cfg(
         lines.append("cl_draw_only_deathnotices 1")
 
     lines.append(f'echo "=== Загружено клипов: {len(clips)} ==="')
+    lines.append('echo "[CLIPPER_READY]"')
 
     if auto_playdemo and demo_name:
         demo_stem = Path(demo_name).name
@@ -232,9 +337,11 @@ def generate_cs2_cfg(
         round_num = clip.get("round", "?")
         weapon = clip.get("primary_weapon", "")
         alias_name = f"hl_clip_{idx}"
+        tag = f"{idx:02d}"
         lines.append(
-            f'alias "{alias_name}" "demo_gototick {start_tick}; echo [CLIP {idx}] '
-            f'R{round_num} {label} {weapon} ({start_tick}->{end_tick})"'
+            f'alias "{alias_name}" "echo [CLIPPER_START_{tag}]; demo_gototick {start_tick}; '
+            f'echo [CLIP {idx}] R{round_num} {label} {weapon} ({start_tick}->{end_tick}); '
+            f'echo [CLIPPER_END_{tag}]"'
         )
         if idx <= 9:
             lines.append(f'bind "F{idx}" "{alias_name}"')

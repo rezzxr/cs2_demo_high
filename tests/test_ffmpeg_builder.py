@@ -8,6 +8,7 @@ from app.ffmpeg_builder import (
     build_encode_command,
     build_video_filter,
     compute_speedramp_windows,
+    parse_dshow_audio_devices,
 )
 
 
@@ -165,3 +166,40 @@ def test_capture_cover_and_concat_commands():
 
     cat = build_concat_command("concat_list.txt", "montage.mp4", ffmpeg_path="ffmpeg")
     assert "concat" in cat and "montage.mp4" in cat
+
+
+def test_capture_command_uses_hwnd():
+    cmd = build_capture_command("raw.mkv", hwnd=123456, fps=60, ffmpeg_path="ffmpeg")
+    assert "hwnd=123456" in cmd
+    assert "desktop" not in cmd
+
+
+def test_parse_dshow_excludes_microphones_and_picks_loopback():
+    sample_output = '''
+[dshow @ 000] DirectShow audio devices
+[dshow @ 000]  "Microphone (Realtek Audio)" (audio)
+[dshow @ 000]  "Микрофон (HyperX)" (audio)
+[dshow @ 000]  "Headset Mic" (audio)
+[dshow @ 000]  "Stereo Mix (Realtek Audio)" (audio)
+'''
+    assert parse_dshow_audio_devices(sample_output) == "Stereo Mix (Realtek Audio)"
+
+    only_mics = '''
+[dshow @ 000] DirectShow audio devices
+[dshow @ 000]  "Microphone (USB)" (audio)
+[dshow @ 000]  "Webcam Audio" (audio)
+'''
+    assert parse_dshow_audio_devices(only_mics) is None
+
+
+def test_encode_command_injects_anullsrc_when_no_audio():
+    cmd = build_encode_command(
+        "raw.mkv",
+        "out.mp4",
+        aspect_mode="9:16",
+        encoder="libx264",
+        ffmpeg_path="ffmpeg",
+        has_audio=False,
+    )
+    joined = " ".join(cmd)
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in joined

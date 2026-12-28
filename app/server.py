@@ -405,6 +405,7 @@ def api_record_stop() -> dict[str, Any]:
 
 
 @app.get("/api/record/status")
+@app.get("/api/recording-status")
 def api_record_status() -> dict[str, Any]:
     return recorder.get_status()
 

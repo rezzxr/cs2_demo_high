@@ -43,8 +43,46 @@ def probe_nvenc(ffmpeg_path: str | None = None) -> bool:
         return False
 
 
+EXCLUDED_AUDIO_KEYWORDS = ("mic", "microphone", "микрофон", "headset", "webcam")
+PREFERRED_LOOPBACK_KEYWORDS = (
+    "stereo mix",
+    "стерео микшер",
+    "virtual-audio-capturer",
+    "vb-audio",
+    "cable output",
+)
+
+
+def parse_dshow_audio_devices(output: str) -> str | None:
+    """Pick the first loopback/system audio device from ffmpeg -list_devices output.
+
+    Explicitly excludes microphones and headsets.
+    """
+    in_audio_section = False
+    for line in output.splitlines():
+        if "DirectShow audio devices" in line:
+            in_audio_section = True
+            continue
+        if "DirectShow video devices" in line:
+            in_audio_section = False
+            continue
+        if "(audio)" in line or in_audio_section:
+            if "Alternative name" in line:
+                continue
+            m = re.search(r'"([^"]+)"', line)
+            if not m:
+                continue
+            name = m.group(1)
+            low = name.lower()
+            if any(bad in low for bad in EXCLUDED_AUDIO_KEYWORDS):
+                continue
+            if any(good in low for good in PREFERRED_LOOPBACK_KEYWORDS):
+                return name
+    return None
+
+
 def detect_dshow_audio_device(ffmpeg_path: str | None = None) -> str | None:
-    """Detect the first DirectShow audio input device on Windows via ffmpeg -list_devices."""
+    """Detect a system/loopback DirectShow audio input device on Windows."""
     exe = ffmpeg_path or find_ffmpeg()
     if not exe:
         return None
@@ -59,20 +97,7 @@ def detect_dshow_audio_device(ffmpeg_path: str | None = None) -> str | None:
         output = (proc.stderr or "") + "\n" + (proc.stdout or "")
     except (OSError, subprocess.SubprocessError):
         return None
-
-    in_audio_section = False
-    for line in output.splitlines():
-        if "DirectShow audio devices" in line:
-            in_audio_section = True
-            continue
-        if "DirectShow video devices" in line:
-            in_audio_section = False
-            continue
-        if "(audio)" in line or in_audio_section:
-            m = re.search(r'"([^"]+)"', line)
-            if m and "Alternative name" not in line:
-                return m.group(1)
-    return None
+    return parse_dshow_audio_devices(output)
 
 
 def choose_video_encoder(prefer_nvenc: bool = True, ffmpeg_path: str | None = None) -> str:
@@ -114,33 +139,46 @@ def compute_speedramp_windows(
 def build_capture_command(
     output_path: str | Path,
     *,
-    duration_sec: float,
+    duration_sec: float | None = 10.0,
     input_width: int = 1920,
     input_height: int = 1080,
     fps: int = 60,
     audio_device: str | None = None,
     ffmpeg_path: str | None = None,
+    hwnd: int | None = None,
     window_title: str | None = "Counter-Strike 2",
 ) -> list[str]:
-    """Build Windows gdigrab (+ optional DirectShow audio) capture command."""
+    """Build Windows gdigrab (+ optional DirectShow system audio) capture command.
+
+    Prefers hwnd=<HWND> so capture works even when CS2 is occluded behind other windows.
+    """
     exe = ffmpeg_path or find_ffmpeg() or "ffmpeg"
     cmd: list[str] = [
         exe,
         "-y",
         "-f", "gdigrab",
         "-framerate", str(int(fps)),
-        "-video_size", f"{int(input_width)}x{int(input_height)}",
     ]
-    if window_title:
-        cmd.extend(["-i", f"title={window_title}"])
+    if hwnd is not None and int(hwnd) > 0:
+        cmd.extend(["-i", f"hwnd={int(hwnd)}"])
+    elif window_title:
+        cmd.extend([
+            "-video_size", f"{int(input_width)}x{int(input_height)}",
+            "-i", f"title={window_title}",
+        ])
     else:
-        cmd.extend(["-i", "desktop"])
+        cmd.extend([
+            "-video_size", f"{int(input_width)}x{int(input_height)}",
+            "-i", "desktop",
+        ])
 
     if audio_device:
         cmd.extend(["-f", "dshow", "-i", f"audio={audio_device}"])
 
+    if duration_sec is not None and duration_sec > 0:
+        cmd.extend(["-t", f"{max(0.2, float(duration_sec)):.2f}"])
+
     cmd.extend([
-        "-t", f"{max(1.0, float(duration_sec)):.2f}",
         "-c:v", "libx264",
         "-preset", "ultrafast",
         "-crf", "16",
@@ -319,6 +357,7 @@ def build_encode_command(
     music_path: str | None = None,
     music_volume: float = 0.25,
     music_ducking: bool = True,
+    has_audio: bool = True,
 ) -> list[str]:
     """Construct the full ffmpeg CLI command for encoding a single highlight clip."""
     exe = ffmpeg_path or find_ffmpeg() or "ffmpeg"
@@ -330,8 +369,17 @@ def build_encode_command(
     if start_sec is not None and start_sec > 0:
         cmd.extend(["-ss", f"{start_sec:.3f}"])
     cmd.extend(["-i", str(input_path)])
+    audio_input_idx = 0
+    next_idx = 1
+    if not has_audio:
+        cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+        audio_input_idx = next_idx
+        next_idx += 1
+    music_input_idx = None
     if use_music:
         cmd.extend(["-stream_loop", "-1", "-i", str(music_path)])
+        music_input_idx = next_idx
+        next_idx += 1
     if duration_sec is not None and duration_sec > 0:
         cmd.extend(["-t", f"{duration_sec:.3f}"])
 
@@ -362,19 +410,19 @@ def build_encode_command(
         kill_times_sec=kill_times_sec,
     )
 
-    if use_music:
+    if use_music and music_input_idx is not None:
         vol = max(0.0, min(1.5, float(music_volume)))
         if music_ducking:
             audio_graph = (
-                f"[0:a]{a_filter},asplit=2[game_main][game_sc];"
-                f"[1:a]volume={vol:.2f}[bgm_in];"
+                f"[{audio_input_idx}:a]{a_filter},asplit=2[game_main][game_sc];"
+                f"[{music_input_idx}:a]volume={vol:.2f}[bgm_in];"
                 f"[bgm_in][game_sc]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=300[bgm_duck];"
                 f"[game_main][bgm_duck]amix=inputs=2:duration=first:dropout_transition=2[aout]"
             )
         else:
             audio_graph = (
-                f"[0:a]{a_filter}[game_main];"
-                f"[1:a]volume={vol:.2f}[bgm_in];"
+                f"[{audio_input_idx}:a]{a_filter}[game_main];"
+                f"[{music_input_idx}:a]volume={vol:.2f}[bgm_in];"
                 f"[game_main][bgm_in]amix=inputs=2:duration=first:dropout_transition=2[aout]"
             )
 
@@ -385,9 +433,12 @@ def build_encode_command(
         cmd.extend(["-filter_complex", fc, "-map", "[vout]", "-map", "[aout]"])
     else:
         if aspect_mode == "16:9":
-            cmd.extend(["-vf", v_filter])
+            if has_audio:
+                cmd.extend(["-vf", v_filter])
+            else:
+                cmd.extend(["-vf", v_filter, "-map", "0:v", "-map", f"{audio_input_idx}:a"])
         else:
-            cmd.extend(["-filter_complex", v_filter, "-map", "[vout]", "-map", "0:a?"])
+            cmd.extend(["-filter_complex", v_filter, "-map", "[vout]", "-map", f"{audio_input_idx}:a?"])
         cmd.extend(["-af", a_filter])
 
     if enc == "h264_nvenc":
