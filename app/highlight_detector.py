@@ -377,8 +377,74 @@ def detect_highlights(
             })
             clip_counter += 1
 
+    highlights = merge_round_highlights(highlights, tick_rate=tr, max_gap_sec=12.0)
     highlights.sort(key=lambda h: (-h["spectacle_score"], h["round"], h["start_tick"]))
     return highlights
+
+
+_LABEL_PRIORITY = {
+    "ACE": 100,
+    "4K": 80,
+    "3K": 60,
+    "1v5": 58,
+    "1v4": 54,
+    "1v3": 50,
+    "1v2": 46,
+    "2K": 35,
+    "ENTRY": 25,
+}
+
+
+def merge_round_highlights(
+    highlights: list[dict[str, Any]],
+    *,
+    tick_rate: float = 64.0,
+    max_gap_sec: float = 12.0,
+) -> list[dict[str, Any]]:
+    """Merge overlapping or adjacent highlights in the same round into a single clip."""
+    if len(highlights) <= 1:
+        return list(highlights)
+
+    max_gap_ticks = int(round(max_gap_sec * tick_rate))
+    ordered = sorted(highlights, key=lambda h: (int(h.get("round", 0)), int(h.get("start_tick", 0))))
+    merged: list[dict[str, Any]] = [dict(ordered[0])]
+
+    for cur in ordered[1:]:
+        prev = merged[-1]
+        same_round = int(cur.get("round", 0)) == int(prev.get("round", 0))
+        gap = int(cur.get("start_tick", 0)) - int(prev.get("end_tick", 0))
+        if same_round and gap <= max_gap_ticks:
+            prev["start_tick"] = min(int(prev.get("start_tick", 0)), int(cur.get("start_tick", 0)))
+            prev["end_tick"] = max(int(prev.get("end_tick", 0)), int(cur.get("end_tick", 0)))
+            prev["first_kill_tick"] = min(
+                int(prev.get("first_kill_tick", prev["start_tick"])),
+                int(cur.get("first_kill_tick", cur["start_tick"])),
+            )
+            prev["last_kill_tick"] = max(
+                int(prev.get("last_kill_tick", prev["end_tick"])),
+                int(cur.get("last_kill_tick", cur["end_tick"])),
+            )
+            prev["duration_sec"] = round((prev["end_tick"] - prev["start_tick"]) / tick_rate, 2)
+            prev["gototick_cmd"] = f"demo_gototick {prev['start_tick']}"
+            prev["kill_ticks"] = sorted(
+                set(prev.get("kill_ticks", [])) | set(cur.get("kill_ticks", []))
+            )
+            prev["kills"] = max(int(prev.get("kills", 0)), int(cur.get("kills", 0)))
+            prev["headshots"] = max(int(prev.get("headshots", 0)), int(cur.get("headshots", 0)))
+            prev["smoke_kills"] = max(int(prev.get("smoke_kills", 0)), int(cur.get("smoke_kills", 0)))
+            prev["blind_kills"] = max(int(prev.get("blind_kills", 0)), int(cur.get("blind_kills", 0)))
+            prev["weapons"] = list(dict.fromkeys(list(prev.get("weapons", [])) + list(cur.get("weapons", []))))
+            prev["tags"] = list(dict.fromkeys(list(prev.get("tags", [])) + list(cur.get("tags", []))))
+            prev["spectacle_score"] = max(int(prev.get("spectacle_score", 0)), int(cur.get("spectacle_score", 0)))
+
+            prev_prio = _LABEL_PRIORITY.get(str(prev.get("label", "")), 0)
+            cur_prio = _LABEL_PRIORITY.get(str(cur.get("label", "")), 0)
+            if cur_prio > prev_prio:
+                prev["label"] = cur["label"]
+        else:
+            merged.append(dict(cur))
+
+    return merged
 
 
 def filter_by_threshold(
