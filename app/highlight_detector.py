@@ -332,6 +332,19 @@ def detect_highlights(
                 spread_sec = max(0.5, (last_tick - first_tick) / tr)
                 score += int(max(0, 12 - spread_sec))
 
+            kill_ticks = [int(k.get("tick", 0)) for k in cluster]
+            best_kill = max(
+                cluster,
+                key=lambda k: (
+                    2 if k.get("thrusmoke") else 0
+                ) + (
+                    2 if k.get("attackerblind") else 0
+                ) + (
+                    1 if k.get("headshot") else 0
+                ),
+            )
+            best_kill_tick = int(best_kill.get("tick", first_tick))
+
             highlights.append({
                 "id": f"clip-{clip_counter:03d}",
                 "map_name": map_name,
@@ -347,11 +360,13 @@ def detect_highlights(
                 "primary_weapon": weapons[0] if weapons else "unknown",
                 "first_kill_tick": first_tick,
                 "last_kill_tick": last_tick,
+                "kill_ticks": kill_ticks,
+                "best_kill_tick": best_kill_tick,
                 "start_tick": start_tick,
                 "end_tick": end_tick,
                 "duration_sec": duration_sec,
                 "segments": merge_tick_segments(
-                    [int(k.get("tick", 0)) for k in cluster],
+                    kill_ticks,
                     tick_rate=tr,
                     pre_pad_sec=pre_pad_sec,
                     post_pad_sec=post_pad_sec,
@@ -364,3 +379,27 @@ def detect_highlights(
 
     highlights.sort(key=lambda h: (-h["spectacle_score"], h["round"], h["start_tick"]))
     return highlights
+
+
+def filter_by_threshold(
+    highlights: list[dict[str, Any]],
+    min_threshold: str = "2K+",
+) -> list[dict[str, Any]]:
+    """Filter highlights by minimum batch threshold (2K+, 3K+, 4K+, ACE, Клатчи)."""
+    norm = (min_threshold or "2K+").strip().upper()
+    if norm in ("2K+", "2K"):
+        return [h for h in highlights if int(h.get("kills", 0)) >= 2 or any(str(t).startswith("1v") for t in h.get("tags", []))]
+    if norm in ("3K+", "3K"):
+        return [h for h in highlights if int(h.get("kills", 0)) >= 3]
+    if norm in ("4K+", "4K"):
+        return [h for h in highlights if int(h.get("kills", 0)) >= 4]
+    if norm == "ACE":
+        return [h for h in highlights if int(h.get("kills", 0)) >= 5 or h.get("label") == "ACE"]
+    if norm in ("КЛАТЧИ", "CLUTCH", "CLUTCHES"):
+        return [
+            h
+            for h in highlights
+            if str(h.get("label", "")).startswith("1v")
+            or any(str(t).startswith("1v") for t in h.get("tags", []))
+        ]
+    return list(highlights)

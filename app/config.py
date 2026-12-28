@@ -14,6 +14,10 @@ OUTPUT_DIR = ROOT_DIR / "output"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 CACHE_FILE = DATA_DIR / "cache.json"
 
+DEFAULT_CS2_EXE = r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe"
+DEFAULT_CS2_CSGO_DIR = r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\csgo"
+DEFAULT_CS2_CFG_DIR = r"C:\Program Files (x86)\Steam\steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg"
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "last_steamid64": "",
     "last_player_name": "",
@@ -29,9 +33,27 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "use_nvenc": True,
     "show_overlay_badge": False,
     "output_dir": str(OUTPUT_DIR),
-    "cs2_path": "",
-    "cs2_cfg_dir": "",
+    "cs2_path": DEFAULT_CS2_EXE,
+    "cs2_csgo_dir": DEFAULT_CS2_CSGO_DIR,
+    "cs2_cfg_dir": DEFAULT_CS2_CFG_DIR,
     "audio_device": "",
+    # Independent optional montage toggles (all off by default = clean clip)
+    "fx_speedramp": False,
+    "speedramp_threshold_sec": 2.2,
+    "speedramp_factor": 3.0,
+    "fx_micro_zoom": False,
+    "fx_music": False,
+    "music_path": "",
+    "music_volume": 0.25,
+    "music_ducking": True,
+    "fx_killfeed_crop": False,
+    "fx_color_grade": False,
+    "fx_fade": False,
+    "fx_hide_hud": False,
+    "fx_concat_montage": False,
+    "fx_generate_cover": False,
+    "keep_raw_mkv": False,
+    "batch_min_threshold": "2K+",
 }
 
 

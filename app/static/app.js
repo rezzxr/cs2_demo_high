@@ -4,6 +4,7 @@
     demo: null,
     selectedPlayer: null,
     highlights: [],
+    pollTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -38,22 +39,45 @@
     return res.json();
   }
 
+  function applySettingsToUi(s) {
+    if (s.kill_window_sec) $("kill-window").value = s.kill_window_sec;
+    if (s.batch_min_threshold) $("batch-threshold").value = s.batch_min_threshold;
+    if (s.aspect_mode) $("aspect-mode").value = s.aspect_mode;
+    if (s.input_width && s.input_height) {
+      const val = `${s.input_width}x${s.input_height}`;
+      const sel = $("input-res");
+      if ([...sel.options].some((o) => o.value === val)) sel.value = val;
+    }
+    $("cs2-path").value = s.cs2_path || "";
+    $("cs2-csgo-dir").value = s.cs2_csgo_dir || "";
+    $("cs2-cfg-dir").value = s.cs2_cfg_dir || "";
+    $("use-nvenc").checked = s.use_nvenc !== false;
+    $("show-badge").checked = Boolean(s.show_overlay_badge);
+
+    $("fx-hide-hud").checked = Boolean(s.fx_hide_hud);
+    $("fx-speedramp").checked = Boolean(s.fx_speedramp);
+    $("sr-thresh").value = s.speedramp_threshold_sec ?? 2.2;
+    $("sr-thresh-val").textContent = $("sr-thresh").value;
+    $("sr-factor").value = s.speedramp_factor ?? 3.0;
+    $("sr-factor-val").textContent = $("sr-factor").value;
+    $("fx-micro-zoom").checked = Boolean(s.fx_micro_zoom);
+    $("fx-music").checked = Boolean(s.fx_music);
+    $("music-path").value = s.music_path || "";
+    $("music-vol").value = s.music_volume ?? 0.25;
+    $("music-vol-val").textContent = $("music-vol").value;
+    $("music-ducking").checked = s.music_ducking !== false;
+    $("fx-killfeed-crop").checked = Boolean(s.fx_killfeed_crop);
+    $("fx-color-grade").checked = Boolean(s.fx_color_grade);
+    $("fx-fade").checked = Boolean(s.fx_fade);
+    $("fx-concat-montage").checked = Boolean(s.fx_concat_montage);
+    $("keep-raw-mkv").checked = Boolean(s.keep_raw_mkv);
+    $("fx-generate-cover").checked = Boolean(s.fx_generate_cover);
+  }
+
   async function init() {
     try {
       state.settings = await api("/api/settings");
-      if (state.settings.kill_window_sec) {
-        $("kill-window").value = state.settings.kill_window_sec;
-      }
-      if (state.settings.aspect_mode) {
-        $("aspect-mode").value = state.settings.aspect_mode;
-      }
-      if (state.settings.input_width && state.settings.input_height) {
-        const val = `${state.settings.input_width}x${state.settings.input_height}`;
-        const sel = $("input-res");
-        if ([...sel.options].some((o) => o.value === val)) sel.value = val;
-      }
-      $("use-nvenc").checked = state.settings.use_nvenc !== false;
-      $("show-badge").checked = Boolean(state.settings.show_overlay_badge);
+      applySettingsToUi(state.settings);
     } catch (_) {}
 
     try {
@@ -202,12 +226,48 @@
       fps: 60,
       use_nvenc: $("use-nvenc").checked,
       show_overlay_badge: $("show-badge").checked,
+      cs2_path: $("cs2-path").value.trim(),
+      cs2_csgo_dir: $("cs2-csgo-dir").value.trim(),
+      cs2_cfg_dir: $("cs2-cfg-dir").value.trim(),
+      fx_hide_hud: $("fx-hide-hud").checked,
+      fx_speedramp: $("fx-speedramp").checked,
+      speedramp_threshold_sec: Number($("sr-thresh").value) || 2.2,
+      speedramp_factor: Number($("sr-factor").value) || 3.0,
+      fx_micro_zoom: $("fx-micro-zoom").checked,
+      fx_music: $("fx-music").checked,
+      music_path: $("music-path").value.trim(),
+      music_volume: Number($("music-vol").value) || 0.25,
+      music_ducking: $("music-ducking").checked,
+      fx_killfeed_crop: $("fx-killfeed-crop").checked,
+      fx_color_grade: $("fx-color-grade").checked,
+      fx_fade: $("fx-fade").checked,
+      fx_concat_montage: $("fx-concat-montage").checked,
+      fx_generate_cover: $("fx-generate-cover").checked,
+      keep_raw_mkv: $("keep-raw-mkv").checked,
     };
   }
 
   function updateExportSummary() {
     const count = state.highlights.filter((h) => h.selected).length;
     $("export-summary").textContent = `Выбрано клипов: ${count} из ${state.highlights.length}`;
+  }
+
+  function startStatusPolling() {
+    if (state.pollTimer) clearInterval(state.pollTimer);
+    state.pollTimer = setInterval(async () => {
+      try {
+        const st = await api("/api/record/status");
+        const parts = [`Статус: ${st.message}`];
+        if (st.clip_total > 0) parts.push(`Клип: ${st.clip_index}/${st.clip_total}`);
+        if (st.file_size_mb > 0) parts.push(`Размер: ${st.file_size_mb} МБ`);
+        if (st.audio_warning) parts.push(st.audio_warning);
+        $("rec-status").textContent = parts.join(" • ");
+        if (st.status !== "running") {
+          clearInterval(state.pollTimer);
+          state.pollTimer = null;
+        }
+      } catch (_) {}
+    }, 1500);
   }
 
   function escapeHtml(s) {
@@ -217,6 +277,58 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   }
+
+  // Presets (just toggle checkboxes — user can tweak any afterward)
+  $("preset-clean").addEventListener("click", () => {
+    $("fx-hide-hud").checked = false;
+    $("fx-speedramp").checked = false;
+    $("fx-micro-zoom").checked = false;
+    $("fx-music").checked = false;
+    $("fx-killfeed-crop").checked = false;
+    $("show-badge").checked = false;
+    $("fx-color-grade").checked = false;
+    $("fx-fade").checked = false;
+    $("fx-concat-montage").checked = false;
+    $("fx-generate-cover").checked = false;
+    showToast("Пресет «Чистый fragmovie»: все эффекты выключены");
+  });
+
+  $("preset-tiktok").addEventListener("click", () => {
+    $("aspect-mode").value = "9:16";
+    $("fx-hide-hud").checked = true;
+    $("fx-speedramp").checked = true;
+    $("fx-micro-zoom").checked = true;
+    $("fx-killfeed-crop").checked = true;
+    $("show-badge").checked = true;
+    $("fx-color-grade").checked = true;
+    $("fx-fade").checked = true;
+    $("fx-generate-cover").checked = true;
+    showToast("Пресет «TikTok / Shorts» применён");
+  });
+
+  $("preset-cinema").addEventListener("click", () => {
+    $("aspect-mode").value = "16:9";
+    $("fx-hide-hud").checked = true;
+    $("fx-speedramp").checked = false;
+    $("fx-micro-zoom").checked = false;
+    $("fx-killfeed-crop").checked = false;
+    $("show-badge").checked = false;
+    $("fx-color-grade").checked = true;
+    $("fx-fade").checked = true;
+    $("fx-concat-montage").checked = true;
+    showToast("Пресет «Кино 16:9» применён");
+  });
+
+  // Sliders live labels
+  $("sr-thresh").addEventListener("input", (e) => {
+    $("sr-thresh-val").textContent = e.target.value;
+  });
+  $("sr-factor").addEventListener("input", (e) => {
+    $("sr-factor-val").textContent = e.target.value;
+  });
+  $("music-vol").addEventListener("input", (e) => {
+    $("music-vol-val").textContent = e.target.value;
+  });
 
   // Events
   const dz = $("dropzone");
@@ -274,6 +386,27 @@
       } else {
         errBox.classList.add("hidden");
       }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $("detect-cs2-btn").addEventListener("click", async () => {
+    try {
+      const p = await api("/api/cs2-paths");
+      $("cs2-path").value = p.cs2_path || "";
+      $("cs2-csgo-dir").value = p.cs2_csgo_dir || "";
+      $("cs2-cfg-dir").value = p.cs2_cfg_dir || "";
+      showToast(p.found === "true" ? "CS2 найдена через Steam!" : "CS2 не найдена — подставлены пути по умолчанию");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $("open-output-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/open-output", { method: "POST" });
+      showToast(res.ok ? `Открыто: ${res.path}` : `Папка: ${res.path}`);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -356,6 +489,7 @@
       });
       $("rec-status").textContent = `Статус: ${res.message}`;
       showToast(res.message);
+      startStatusPolling();
     } catch (err) {
       showToast(err.message, true);
     }

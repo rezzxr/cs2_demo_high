@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CS2 Vertical Highlight Maker</title>
+  <title>CS2 Highlight Studio</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="dot"></span>
-      <span>CS2 Highlight Maker</span>
+      <span>CS2 Highlight Studio</span>
       <span class="badge-muted">9:16 • Local • Free</span>
     </div>
     <nav class="steps" aria-label="Шаги">
@@ -38,6 +38,13 @@
 
       <div class="card row-card">
         <input type="text" id="folder-input" placeholder="Путь к папке с демками, например D:\CS2\demos" />
+        <select id="batch-threshold" title="Минимальный порог для пакетной очереди">
+          <option value="2K+">2K+</option>
+          <option value="3K+">3K+</option>
+          <option value="4K+">4K+</option>
+          <option value="ACE">ACE</option>
+          <option value="Клатчи">Клатчи</option>
+        </select>
         <button id="scan-folder-btn" class="btn secondary">Сканировать папку</button>
       </div>
 
@@ -104,19 +111,95 @@
         <button class="btn secondary" data-go-step="2">← К списку моментов</button>
       </div>
 
+      <!-- Быстрые пресеты -->
+      <div class="card">
+        <div class="panel-header" style="margin-bottom:6px;">
+          <h3 style="margin:0;">Быстрые пресеты</h3>
+          <span class="meta" style="margin:0;">Просто выставляют галочки ниже — любую можно изменить вручную</span>
+        </div>
+        <div class="actions">
+          <button id="preset-clean" class="btn secondary">Чистый fragmovie</button>
+          <button id="preset-tiktok" class="btn secondary">TikTok / Shorts</button>
+          <button id="preset-cinema" class="btn secondary">Кино 16:9</button>
+        </div>
+      </div>
+
       <div class="grid-2">
+        <!-- Настройки монтажа (независимые переключатели) -->
         <div class="card">
-          <h3>Быстрый экспорт (без запуска CS2)</h3>
-          <p class="meta">Мгновенно создаёт готовый файл переходов и таймкоды для выбранных клипов.</p>
-          <div class="actions stack">
-            <button id="export-cfg-btn" class="btn primary">Сохранить highlights.cfg</button>
-            <button id="export-vdm-btn" class="btn secondary">Сохранить .vdm таймлайн</button>
+          <h3>Настройки монтажа (всё по выбору)</h3>
+          <div class="form-grid">
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-hide-hud" />
+              <span>Скрывать лишний HUD в CS2 (<code>cl_draw_only_deathnotices 1</code>)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-speedramp" />
+              <span>Спидрамп между фрагами (возврат 1.0x за 0.7 с до фрага)</span>
+            </label>
+            <div class="row-card" style="gap:8px; padding:4px 0;">
+              <label style="flex:1; font-size:12px;">
+                Порог паузы: <span id="sr-thresh-val">2.2</span> с
+                <input type="range" id="sr-thresh" min="1.2" max="6.0" step="0.2" value="2.2" />
+              </label>
+              <label style="flex:1; font-size:12px;">
+                Скорость: <span id="sr-factor-val">3.0</span>x
+                <input type="range" id="sr-factor" min="2.5" max="4.0" step="0.1" value="3.0" />
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-micro-zoom" />
+              <span>Микро-зум и всплеск контраста на фрагах (1.00 → 1.06 → 1.00)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-music" />
+              <span>Фоновая музыка (локальный .mp3 / .wav)</span>
+            </label>
+            <input type="text" id="music-path" placeholder="Путь к .mp3/.wav, например D:\Music\track.mp3" />
+            <div class="row-card" style="gap:8px; padding:2px 0;">
+              <label style="flex:1; font-size:12px;">
+                Громкость: <span id="music-vol-val">0.25</span>
+                <input type="range" id="music-vol" min="0.05" max="1.0" step="0.05" value="0.25" />
+              </label>
+              <label class="checkbox-row" style="font-size:12px;">
+                <input type="checkbox" id="music-ducking" checked />
+                <span>Приглушать под выстрелы</span>
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-killfeed-crop" />
+              <span>Вырезка киллфида сверху в 9:16</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="show-badge" />
+              <span>Текстовая плашка сверху (ACE / 4K / 3K + карта)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-color-grade" />
+              <span>Лёгкая цветокоррекция</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-fade" />
+              <span>Плавный fade (0.25 с в начале и конце)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-concat-montage" />
+              <span>Склеить все выбранные клипы в общий <code>montage.mp4</code></span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="keep-raw-mkv" />
+              <span>Оставлять исходные <code>raw_capture_XX.mkv</code></span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="fx-generate-cover" />
+              <span>Генерировать обложку <code>cover_XX.jpg</code></span>
+            </label>
           </div>
-          <pre id="export-preview" class="code-box hidden"></pre>
         </div>
 
+        <!-- Пути CS2 и запись MP4 -->
         <div class="card">
-          <h3>Автозапись и сборка MP4</h3>
+          <h3>Пути CS2 и автозапись MP4</h3>
           <div class="form-grid">
             <label>
               Формат
@@ -134,23 +217,40 @@
                 <option value="2560x1440">2560×1440 (16:9)</option>
               </select>
             </label>
+            <label>
+              Путь к cs2.exe
+              <input type="text" id="cs2-path" />
+            </label>
+            <label>
+              Папка csgo (для временной копии .dem)
+              <input type="text" id="cs2-csgo-dir" />
+            </label>
+            <label>
+              Папка cfg (для clipper_auto.cfg)
+              <input type="text" id="cs2-cfg-dir" />
+            </label>
+            <button id="detect-cs2-btn" class="btn ghost" type="button">Автопоиск через Steam</button>
             <label class="checkbox-row">
               <input type="checkbox" id="use-nvenc" checked />
               <span>Использовать NVENC (автооткат на libx264)</span>
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="show-badge" />
-              <span>Плашка сверху (ACE / 4K / 3K + карта)</span>
-            </label>
           </div>
+
           <div class="actions stack" style="margin-top:14px;">
-            <button id="gen-ffmpeg-btn" class="btn secondary">Показать команды ffmpeg</button>
             <div class="actions">
-              <button id="start-rec-btn" class="btn primary">Подготовить автозапись</button>
+              <button id="start-rec-btn" class="btn primary">Записать и собрать MP4</button>
               <button id="stop-rec-btn" class="btn danger">Стоп</button>
+              <button id="open-output-btn" class="btn secondary">Открыть папку output</button>
+            </div>
+            <div class="actions">
+              <button id="export-cfg-btn" class="btn secondary">Сохранить highlights.cfg</button>
+              <button id="export-vdm-btn" class="btn secondary">Сохранить .vdm</button>
+              <button id="gen-ffmpeg-btn" class="btn ghost">Команды ffmpeg</button>
             </div>
           </div>
+
           <div id="rec-status" class="meta" style="margin-top:10px;">Статус: ожидание.</div>
+          <pre id="export-preview" class="code-box hidden"></pre>
           <pre id="ffmpeg-preview" class="code-box hidden"></pre>
         </div>
       </div>

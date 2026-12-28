@@ -1,6 +1,14 @@
 """Tests for ffmpeg 9:16 / 16:9 command builder, 1280x960 4:3 handling, NVENC fallback, and audio."""
 
-from app.ffmpeg_builder import build_audio_filter, build_encode_command, build_video_filter
+from app.ffmpeg_builder import (
+    build_audio_filter,
+    build_capture_command,
+    build_concat_command,
+    build_cover_command,
+    build_encode_command,
+    build_video_filter,
+    compute_speedramp_windows,
+)
 
 
 def test_9_16_vertical_1920x1080_filter():
@@ -51,3 +59,109 @@ def test_build_encode_command_nvenc_and_x264_fallback():
     )
     assert "h264_nvenc" in cmd_nvenc
     assert "-vf" in cmd_nvenc
+
+
+def test_clean_mode_all_fx_off():
+    cmd = build_encode_command(
+        "in.mkv",
+        "out.mp4",
+        aspect_mode="9:16",
+        encoder="libx264",
+        ffmpeg_path="ffmpeg",
+        fx_fade=False,
+        fx_color_grade=False,
+        fx_killfeed_crop=False,
+        fx_micro_zoom=False,
+        fx_speedramp=False,
+        fx_music=False,
+        overlay_text=None,
+    )
+    joined = " ".join(cmd)
+    assert "fade=" not in joined
+    assert "afade=" not in joined
+    assert "eq=" not in joined
+    assert "setpts=" not in joined
+    assert "sidechaincompress" not in joined
+    assert "drawtext=" not in joined
+    assert "kf_src" not in joined
+
+
+def test_speedramp_option_only():
+    windows = compute_speedramp_windows([1.0, 5.0], threshold_sec=2.2, return_before_sec=0.7)
+    assert len(windows) == 1
+    assert windows[0][1] == 4.3
+    vf = build_video_filter(
+        1920,
+        1080,
+        aspect_mode="9:16",
+        fx_fade=False,
+        fx_speedramp=True,
+        kill_times_sec=[1.0, 5.0],
+        speedramp_threshold_sec=2.2,
+        speedramp_factor=3.0,
+    )
+    assert "setpts=" in vf
+    assert "PTS/3.00" in vf
+
+
+def test_micro_zoom_option_only():
+    vf = build_video_filter(
+        1920,
+        1080,
+        aspect_mode="9:16",
+        fx_fade=False,
+        fx_micro_zoom=True,
+        kill_times_sec=[2.0, 4.5],
+    )
+    assert "eq=contrast=1.08" in vf
+    assert "iw/1.06" in vf
+    assert "between(t,2.000,2.180)" in vf
+
+
+def test_killfeed_9_16_option_only():
+    vf = build_video_filter(
+        1920,
+        1080,
+        aspect_mode="9:16",
+        fx_fade=False,
+        fx_killfeed_crop=True,
+    )
+    assert "split=3" in vf
+    assert "[kf_src]" in vf
+    assert "overlay=(W-w)/2:190" in vf
+
+
+def test_music_with_sidechaincompress():
+    cmd = build_encode_command(
+        "in.mkv",
+        "out.mp4",
+        aspect_mode="9:16",
+        encoder="libx264",
+        ffmpeg_path="ffmpeg",
+        fx_fade=False,
+        fx_music=True,
+        music_path="music.mp3",
+        music_volume=0.3,
+        music_ducking=True,
+    )
+    joined = " ".join(cmd)
+    assert "music.mp3" in joined
+    assert "volume=0.30" in joined
+    assert "sidechaincompress" in joined
+    assert "amix=inputs=2" in joined
+
+
+def test_capture_cover_and_concat_commands():
+    cap = build_capture_command("raw_capture_01.mkv", duration_sec=10.0, audio_device="Stereo Mix", ffmpeg_path="ffmpeg")
+    assert "gdigrab" in cap
+    assert "audio=Stereo Mix" in cap
+
+    cap_no_audio = build_capture_command("raw_capture_01.mkv", duration_sec=10.0, audio_device=None, ffmpeg_path="ffmpeg")
+    assert "gdigrab" in cap_no_audio
+    assert "dshow" not in cap_no_audio
+
+    cov = build_cover_command("out.mp4", "cover_01.jpg", timestamp_sec=3.2, ffmpeg_path="ffmpeg")
+    assert "-frames:v" in cov and "cover_01.jpg" in cov
+
+    cat = build_concat_command("concat_list.txt", "montage.mp4", ffmpeg_path="ffmpeg")
+    assert "concat" in cat and "montage.mp4" in cat

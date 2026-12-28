@@ -1,11 +1,84 @@
-"""CS2 .cfg/.vdm generation and safe child-process recording controller."""
+"""CS2 path discovery, .cfg/.vdm generation, and real background capture/encode controller."""
 
 from __future__ import annotations
 
+import re
+import shutil
 import subprocess
+import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
+
+from app.config import DEFAULT_CS2_CFG_DIR, DEFAULT_CS2_CSGO_DIR, DEFAULT_CS2_EXE
+from app.ffmpeg_builder import (
+    build_capture_command,
+    build_concat_command,
+    build_cover_command,
+    build_encode_command,
+    choose_video_encoder,
+    detect_dshow_audio_device,
+    find_ffmpeg,
+)
+
+
+def _parse_libraryfolders_vdf(vdf_path: Path) -> list[Path]:
+    """Extract Steam library paths from steamapps/libraryfolders.vdf."""
+    if not vdf_path.exists():
+        return []
+    try:
+        text = vdf_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    paths: list[Path] = []
+    for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+        raw = match.group(1).replace("\\\\", "\\")
+        paths.append(Path(raw))
+    return paths
+
+
+def find_cs2_paths() -> dict[str, str]:
+    """Auto-discover CS2 paths via Windows Steam registry + libraryfolders.vdf."""
+    candidates: list[Path] = [Path(DEFAULT_CS2_EXE)]
+
+    if sys.platform == "win32":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                steam_path_str, _ = winreg.QueryValueEx(key, "SteamPath")
+                steam_root = Path(steam_path_str)
+                libs = [steam_root] + _parse_libraryfolders_vdf(
+                    steam_root / "steamapps" / "libraryfolders.vdf"
+                )
+                for lib in libs:
+                    candidates.insert(
+                        0,
+                        lib / "steamapps" / "common" / "Counter-Strike Global Offensive" / "game" / "bin" / "win64" / "cs2.exe",
+                    )
+        except Exception:
+            pass
+
+    for exe in candidates:
+        if exe.exists():
+            # .../game/bin/win64/cs2.exe -> .../game/csgo
+            game_dir = exe.parent.parent.parent
+            csgo_dir = game_dir / "csgo"
+            cfg_dir = csgo_dir / "cfg"
+            return {
+                "found": "true",
+                "cs2_path": str(exe),
+                "cs2_csgo_dir": str(csgo_dir),
+                "cs2_cfg_dir": str(cfg_dir),
+            }
+
+    return {
+        "found": "false",
+        "cs2_path": DEFAULT_CS2_EXE,
+        "cs2_csgo_dir": DEFAULT_CS2_CSGO_DIR,
+        "cs2_cfg_dir": DEFAULT_CS2_CFG_DIR,
+    }
 
 
 def generate_cs2_cfg(
@@ -13,21 +86,31 @@ def generate_cs2_cfg(
     clips: list[dict[str, Any]],
     player_name: str = "",
     steamid64: str = "",
+    *,
+    hide_hud: bool = False,
+    auto_playdemo: bool = False,
+    quit_after: bool = False,
 ) -> str:
-    """Generate a CS2 console .cfg with keybinds to jump between highlight ticks."""
+    """Generate a CS2 console .cfg with keybinds/jumps for highlight ticks."""
     lines = [
-        "// CS2 Vertical Highlight Maker — Auto-generated CFG",
+        "// CS2 Highlight Studio — Auto-generated CFG",
         f"// Demo: {demo_name}",
         f"// Player: {player_name or steamid64 or 'unknown'}",
-        "// Использование: поместите файл в game/csgo/cfg/ и выполните: exec highlights.cfg",
         "",
         "sv_cheats 1",
-        "cl_draw_only_deathnotices 1",
         "spec_show_xray 0",
         "demo_ui_enable 0",
-        "",
-        f'echo "=== Загружено клипов: {len(clips)} ==="',
     ]
+    if hide_hud:
+        lines.append("cl_draw_only_deathnotices 1")
+
+    lines.append(f'echo "=== Загружено клипов: {len(clips)} ==="')
+
+    if auto_playdemo and demo_name:
+        demo_stem = Path(demo_name).name
+        lines.append(f'playdemo "{demo_stem}"')
+        if player_name:
+            lines.append(f'spec_player "{player_name}"')
 
     for idx, clip in enumerate(clips, start=1):
         start_tick = int(clip.get("start_tick", 0))
@@ -50,6 +133,9 @@ def generate_cs2_cfg(
             "// Клавиши F1..F9 — быстрый переход к клипам 1..9",
             f"demo_gototick {first_tick}",
         ])
+
+    if quit_after:
+        lines.append("echo \"=== Автозапись завершена ===\"")
     return "\n".join(lines) + "\n"
 
 
@@ -105,76 +191,372 @@ def write_export_file(content: str, output_path: str | Path) -> Path:
 
 
 class RecordingController:
-    """Manages child processes (CS2 / ffmpeg) with safe stop & cleanup."""
+    """Manages real CS2 + ffmpeg capture/encode lifecycle with live status and safe stop."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
         self._processes: list[subprocess.Popen[Any]] = []
-        self._status: str = "idle"
-        self._message: str = "Ожидание запуска."
-        self._last_cfg: str = ""
+        self._temp_files: list[Path] = []
+        self._state: dict[str, Any] = {
+            "status": "idle",
+            "stage": "idle",
+            "message": "Ожидание запуска.",
+            "clip_index": 0,
+            "clip_total": 0,
+            "active_processes": 0,
+            "audio_warning": "",
+            "last_cfg": "",
+            "output_dir": "",
+            "file_size_mb": 0.0,
+        }
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             alive = [p for p in self._processes if p.poll() is None]
-            if self._status == "running" and not alive:
-                self._status = "finished"
-                self._message = "Все дочерние процессы завершены."
-            return {
-                "status": self._status,
-                "message": self._message,
-                "active_processes": len(alive),
-                "last_cfg": self._last_cfg,
-            }
+            snapshot = dict(self._state)
+            snapshot["active_processes"] = len(alive)
+            return snapshot
+
+    def _update(self, **kwargs: Any) -> None:
+        with self._lock:
+            self._state.update(kwargs)
+
+    def _cleanup_temp_files(self) -> None:
+        with self._lock:
+            files = list(self._temp_files)
+            self._temp_files.clear()
+        for f in files:
+            try:
+                if f.exists():
+                    f.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _run_pipeline(
+        self,
+        *,
+        demo_path: str,
+        clips: list[dict[str, Any]],
+        output_dir: Path,
+        cs2_path: str,
+        cs2_csgo_dir: str,
+        cs2_cfg_dir: str,
+        player_name: str,
+        steamid64: str,
+        options: dict[str, Any],
+    ) -> None:
+        ffmpeg_exe = find_ffmpeg()
+        if not ffmpeg_exe:
+            self._update(
+                status="error",
+                stage="no_ffmpeg",
+                message="ffmpeg не найден в PATH и bin/ffmpeg.exe. Сборка MP4 невозможна.",
+            )
+            return
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        cfg_dir = Path(cs2_cfg_dir) if cs2_cfg_dir else Path(DEFAULT_CS2_CFG_DIR)
+        csgo_dir = Path(cs2_csgo_dir) if cs2_csgo_dir else Path(DEFAULT_CS2_CSGO_DIR)
+        cfg_path = cfg_dir / "clipper_auto.cfg"
+        temp_demo_name = "clipper_temp.dem"
+        temp_demo_path = csgo_dir / temp_demo_name
+
+        # Copy demo to csgo/ folder for reliable playdemo
+        try:
+            csgo_dir.mkdir(parents=True, exist_ok=True)
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            if Path(demo_path).exists():
+                shutil.copy2(demo_path, temp_demo_path)
+                with self._lock:
+                    self._temp_files.append(temp_demo_path)
+        except OSError as exc:
+            self._update(
+                status="error",
+                stage="copy_demo_error",
+                message=f"Не удалось скопировать .dem в папку csgo: {exc}",
+            )
+            return
+
+        # Write clipper_auto.cfg
+        cfg_content = generate_cs2_cfg(
+            demo_name=temp_demo_name,
+            clips=clips,
+            player_name=player_name,
+            steamid64=steamid64,
+            hide_hud=bool(options.get("fx_hide_hud", False)),
+            auto_playdemo=True,
+            quit_after=True,
+        )
+        try:
+            write_export_file(cfg_content, cfg_path)
+            with self._lock:
+                self._temp_files.append(cfg_path)
+            self._update(last_cfg=str(cfg_path))
+        except OSError as exc:
+            self._update(
+                status="error",
+                stage="write_cfg_error",
+                message=f"Не удалось записать clipper_auto.cfg: {exc}",
+            )
+            self._cleanup_temp_files()
+            return
+
+        # Detect DirectShow audio device
+        audio_dev = options.get("audio_device") or detect_dshow_audio_device(ffmpeg_exe)
+        audio_warning = ""
+        if not audio_dev:
+            audio_warning = "Аудиовход DirectShow не найден — запись будет только видео."
+        self._update(audio_warning=audio_warning)
+
+        input_w = int(options.get("input_width", 1920))
+        input_h = int(options.get("input_height", 1080))
+        fps = int(options.get("fps", 60))
+
+        # Launch cs2.exe if present
+        cs2_exe = Path(cs2_path) if cs2_path else Path(DEFAULT_CS2_EXE)
+        if cs2_exe.exists():
+            self._update(stage="launch_cs2", message="Запуск CS2 с clipper_auto.cfg…")
+            try:
+                cs2_proc = subprocess.Popen([
+                    str(cs2_exe),
+                    "-windowed",
+                    "-noborder",
+                    "-w", str(input_w),
+                    "-h", str(input_h),
+                    "+exec", "clipper_auto.cfg",
+                ])
+                with self._lock:
+                    self._processes.append(cs2_proc)
+                time.sleep(2.0)
+            except OSError as exc:
+                self._update(message=f"Не удалось запустить cs2.exe: {exc}")
+
+        prefer_nvenc = bool(options.get("use_nvenc", True))
+        encoder = choose_video_encoder(prefer_nvenc=prefer_nvenc, ffmpeg_path=ffmpeg_exe)
+        encoded_files: list[Path] = []
+        keep_raw = bool(options.get("keep_raw_mkv", False))
+
+        for idx, clip in enumerate(clips, start=1):
+            if self._stop_event.is_set():
+                break
+
+            duration_sec = max(2.0, float(clip.get("duration_sec", 8.0) or 8.0))
+            raw_mkv = output_dir / f"raw_capture_{idx:02d}.mkv"
+            map_name = clip.get("map_name", "map")
+            label = clip.get("label", "CLIP")
+            out_mp4 = output_dir / f"{idx:02d}_{map_name}_{label}.mp4"
+
+            self._update(
+                stage="capture",
+                clip_index=idx,
+                clip_total=len(clips),
+                message=f"Запись клипа {idx}/{len(clips)} ({map_name} {label})…",
+            )
+
+            cap_cmd = build_capture_command(
+                raw_mkv,
+                duration_sec=duration_sec,
+                input_width=input_w,
+                input_height=input_h,
+                fps=fps,
+                audio_device=audio_dev or None,
+                ffmpeg_path=ffmpeg_exe,
+            )
+            try:
+                proc = subprocess.Popen(cap_cmd)
+                with self._lock:
+                    self._processes.append(proc)
+                proc.wait()
+            except OSError as exc:
+                self._update(message=f"Ошибка захвата клипа {idx}: {exc}")
+                continue
+
+            if self._stop_event.is_set():
+                break
+
+            self._update(
+                stage="encode",
+                message=f"Кодирование клипа {idx}/{len(clips)} ({encoder})…",
+            )
+
+            start_tick = int(clip.get("start_tick", 0))
+            tick_rate = 64.0
+            kill_times_sec = [
+                max(0.0, (int(t) - start_tick) / tick_rate)
+                for t in clip.get("kill_ticks", [])
+            ]
+            overlay = (
+                f"{label}  •  {map_name}" if options.get("show_overlay_badge") else None
+            )
+
+            enc_cmd = build_encode_command(
+                raw_mkv,
+                out_mp4,
+                input_width=input_w,
+                input_height=input_h,
+                aspect_mode=str(options.get("aspect_mode", "9:16")),
+                fps=fps,
+                encoder=encoder,
+                ffmpeg_path=ffmpeg_exe,
+                duration_sec=duration_sec,
+                overlay_text=overlay,
+                fx_fade=bool(options.get("fx_fade", False)),
+                fx_color_grade=bool(options.get("fx_color_grade", False)),
+                fx_killfeed_crop=bool(options.get("fx_killfeed_crop", False)),
+                fx_micro_zoom=bool(options.get("fx_micro_zoom", False)),
+                kill_times_sec=kill_times_sec,
+                fx_speedramp=bool(options.get("fx_speedramp", False)),
+                speedramp_threshold_sec=float(options.get("speedramp_threshold_sec", 2.2)),
+                speedramp_factor=float(options.get("speedramp_factor", 3.0)),
+                fx_music=bool(options.get("fx_music", False)),
+                music_path=str(options.get("music_path", "") or ""),
+                music_volume=float(options.get("music_volume", 0.25)),
+                music_ducking=bool(options.get("music_ducking", True)),
+            )
+
+            rc = self._run_blocking(enc_cmd)
+            if rc != 0 and encoder == "h264_nvenc" and not self._stop_event.is_set():
+                # Automatic fallback to libx264 on NVENC codec error
+                self._update(message=f"NVENC недоступен для клипа {idx}, откат на libx264…")
+                enc_cmd_fb = build_encode_command(
+                    raw_mkv,
+                    out_mp4,
+                    input_width=input_w,
+                    input_height=input_h,
+                    aspect_mode=str(options.get("aspect_mode", "9:16")),
+                    fps=fps,
+                    encoder="libx264",
+                    ffmpeg_path=ffmpeg_exe,
+                    duration_sec=duration_sec,
+                    overlay_text=overlay,
+                    fx_fade=bool(options.get("fx_fade", False)),
+                    fx_color_grade=bool(options.get("fx_color_grade", False)),
+                    fx_killfeed_crop=bool(options.get("fx_killfeed_crop", False)),
+                    fx_micro_zoom=bool(options.get("fx_micro_zoom", False)),
+                    kill_times_sec=kill_times_sec,
+                    fx_speedramp=bool(options.get("fx_speedramp", False)),
+                    speedramp_threshold_sec=float(options.get("speedramp_threshold_sec", 2.2)),
+                    speedramp_factor=float(options.get("speedramp_factor", 3.0)),
+                    fx_music=bool(options.get("fx_music", False)),
+                    music_path=str(options.get("music_path", "") or ""),
+                    music_volume=float(options.get("music_volume", 0.25)),
+                    music_ducking=bool(options.get("music_ducking", True)),
+                )
+                rc = self._run_blocking(enc_cmd_fb)
+
+            if rc == 0 and out_mp4.exists():
+                encoded_files.append(out_mp4)
+                size_mb = round(out_mp4.stat().st_size / (1024 * 1024), 2)
+                self._update(file_size_mb=size_mb)
+
+                if options.get("fx_generate_cover"):
+                    best_tick = int(clip.get("best_kill_tick", start_tick))
+                    cover_ts = max(0.0, (best_tick - start_tick) / tick_rate - 0.15)
+                    cover_path = output_dir / f"cover_{idx:02d}.jpg"
+                    self._run_blocking(
+                        build_cover_command(
+                            out_mp4, cover_path, timestamp_sec=cover_ts, ffmpeg_path=ffmpeg_exe
+                        )
+                    )
+
+            if not keep_raw and raw_mkv.exists():
+                raw_mkv.unlink(missing_ok=True)
+
+        # Optional concat into montage.mp4
+        if (
+            not self._stop_event.is_set()
+            and options.get("fx_concat_montage")
+            and len(encoded_files) >= 2
+        ):
+            self._update(stage="concat", message="Склейка общего montage.mp4…")
+            list_file = output_dir / "concat_list.txt"
+            list_file.write_text(
+                "\n".join(f"file '{p.name}'" for p in encoded_files),
+                encoding="utf-8",
+            )
+            self._run_blocking(
+                build_concat_command(list_file, output_dir / "montage.mp4", ffmpeg_path=ffmpeg_exe)
+            )
+            list_file.unlink(missing_ok=True)
+
+        self._cleanup_temp_files()
+        if self._stop_event.is_set():
+            self._update(status="stopped", stage="stopped", message="Запись остановлена пользователем.")
+        else:
+            self._update(
+                status="finished",
+                stage="done",
+                message=f"Готово! Собрано клипов: {len(encoded_files)}/{len(clips)}.",
+            )
+
+    def _run_blocking(self, cmd: list[str]) -> int:
+        try:
+            proc = subprocess.Popen(cmd)
+            with self._lock:
+                self._processes.append(proc)
+            return proc.wait()
+        except OSError:
+            return 1
 
     def start_recording(
         self,
         *,
-        cfg_path: str | Path,
+        demo_path: str = "",
+        clips: list[dict[str, Any]] | None = None,
+        output_dir: str | Path = "",
+        cs2_path: str = "",
+        cs2_csgo_dir: str = "",
+        cs2_cfg_dir: str = "",
+        player_name: str = "",
+        steamid64: str = "",
+        options: dict[str, Any] | None = None,
+        cfg_path: str | Path = "",
         commands: list[list[str]] | None = None,
     ) -> dict[str, Any]:
-        """Start recording commands in the background (used on Windows with live CS2)."""
+        """Start the real background CS2 + ffmpeg recording/encoding pipeline."""
         with self._lock:
-            if any(p.poll() is None for p in self._processes):
-                return {
-                    "status": "running",
-                    "message": "Запись уже выполняется.",
-                    "active_processes": len(self._processes),
-                    "last_cfg": self._last_cfg,
-                }
+            if self._thread and self._thread.is_alive():
+                return dict(self._state)
+
+            self._stop_event.clear()
             self._processes = []
-            self._last_cfg = str(cfg_path)
-            started = 0
-            errors: list[str] = []
+            self._temp_files = []
+            out_dir = Path(output_dir) if output_dir else Path("output")
+            self._state.update({
+                "status": "running",
+                "stage": "starting",
+                "message": "Подготовка к записи и сборке MP4…",
+                "clip_index": 0,
+                "clip_total": len(clips or []),
+                "output_dir": str(out_dir),
+                "last_cfg": str(cfg_path),
+                "audio_warning": "",
+                "file_size_mb": 0.0,
+            })
 
-            for cmd in commands or []:
-                try:
-                    proc = subprocess.Popen(cmd)
-                    self._processes.append(proc)
-                    started += 1
-                except OSError as exc:
-                    errors.append(str(exc))
-
-            if started > 0:
-                self._status = "running"
-                self._message = f"Запущено процессов: {started}."
-            else:
-                self._status = "ready_cfg_only"
-                detail = f" Ошибки: {'; '.join(errors)}" if errors else ""
-                self._message = (
-                    "Временный .cfg создан. Для живой автозаписи на Windows укажите путь к CS2 и ffmpeg."
-                    + detail
-                )
-
-            return {
-                "status": self._status,
-                "message": self._message,
-                "active_processes": started,
-                "last_cfg": self._last_cfg,
-            }
+            self._thread = threading.Thread(
+                target=self._run_pipeline,
+                kwargs={
+                    "demo_path": demo_path,
+                    "clips": clips or [],
+                    "output_dir": out_dir,
+                    "cs2_path": cs2_path,
+                    "cs2_csgo_dir": cs2_csgo_dir,
+                    "cs2_cfg_dir": cs2_cfg_dir,
+                    "player_name": player_name,
+                    "steamid64": steamid64,
+                    "options": options or {},
+                },
+                daemon=True,
+            )
+            self._thread.start()
+            return dict(self._state)
 
     def stop_all(self) -> dict[str, Any]:
-        """Gracefully terminate all managed child processes."""
+        """Gracefully terminate ffmpeg and cs2.exe and remove temp .cfg and .dem copy."""
+        self._stop_event.set()
         with self._lock:
             stopped = 0
             for proc in self._processes:
@@ -189,14 +571,15 @@ class RecordingController:
                             pass
                     stopped += 1
             self._processes = []
-            self._status = "stopped"
-            self._message = f"Остановлено процессов: {stopped}."
-            return {
-                "status": self._status,
-                "message": self._message,
-                "active_processes": 0,
-                "last_cfg": self._last_cfg,
-            }
+
+        self._cleanup_temp_files()
+        self._update(
+            status="stopped",
+            stage="stopped",
+            active_processes=0,
+            message=f"Остановлено процессов: {stopped}. Временные файлы удалены.",
+        )
+        return self.get_status()
 
 
 recorder = RecordingController()
